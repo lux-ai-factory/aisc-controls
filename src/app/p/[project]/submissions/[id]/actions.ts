@@ -6,7 +6,6 @@ import { projectDbFor, writableProject } from "@/lib/projectDb";
 import type { PrismaClient, SubmissionAnswer } from "@prisma/client";
 import { parseAnswers, REVISED, type ParsedAnswer } from "@/lib/checklistForm";
 import { latestVersion } from "@/lib/systemVersion";
-import { callerToken } from "@/lib/access/callerToken";
 import { emitEvent } from "@/vendor/aisc-ledger/emit";
 import { submissionState } from "@/lib/ledger/state";
 import { carryProofFiles } from "@/lib/proofFiles";
@@ -34,6 +33,11 @@ async function loadSubmission(prisma: PrismaClient, submissionId: string) {
 /** Whether an answer is exactly the one already stored for its question. */
 function isUnchanged(answer: ParsedAnswer, before: SubmissionAnswer | undefined): before is SubmissionAnswer {
   return before !== undefined && before.answer === answer.answer && before.score === answer.score;
+}
+
+/** An answer given again as it is stored, whose stored answer has no card version stamp. */
+function isUnstamped(answer: ParsedAnswer, before: SubmissionAnswer | undefined): boolean {
+  return isUnchanged(answer, before) && before.systemVersionPid === null;
 }
 
 /** A unique key two requests raced for (Prisma's P2002). */
@@ -67,22 +71,16 @@ export async function saveDraft(
   const shouldClose = formData.get("intent") === "close";
 
   // Each answer carries the card version that was the latest when it was
-  // answered. The rows are deleted and recreated, so an unchanged answer keeps
-  // its old stamp; only a new or changed one is stamped now. "Unchanged" is
+  // answered. An unchanged answer keeps its old stamp; only a new or changed one
+  // is stamped now, and an unchanged one that has no stamp (it was given before
+  // the card had a version) takes the latest version's, keeping when it was given:
+  // a report reads only the answers stamped with its version. "Unchanged" is
   // decided against the answers read under the lock (another tab may have saved
-  // since the page read them). The platform is asked outside the transaction,
-  // and only when there is something to stamp: when the read under the lock
-  // finds a change the first guess missed, the save asks and runs again.
+  // since the page read them), and the latest version is read in the same
+  // transaction, from the project's own database.
   const parsed = parseAnswers(formData, validIds);
-  const guess = new Map(
-    (await prisma.submissionAnswer.findMany({ where: { submissionId } })).map((a) => [a.questionId, a]),
-  );
-  type Latest = Awaited<ReturnType<typeof latestVersion>>;
-  let latest: Latest | undefined = parsed.every((a) => isUnchanged(a, guess.get(a.questionId)))
-    ? undefined
-    : await latestVersion(project, await callerToken());
 
-  const attempt = (known: Latest | undefined) => prisma.$transaction(async (tx) => {
+  const saved = await prisma.$transaction(async (tx) => {
     // A review of the checklist locks it to replace its questions: this waits for it, and refuses an answer
     // to a question it removed rather than failing on the foreign key.
     const [checklist] = await tx.$queryRaw<{ questions_version: number }[]>`
@@ -96,19 +94,30 @@ export async function saveDraft(
     if (!now || now.status !== "Draft") return "closed" as const;
     const replaced = await tx.submissionAnswer.findMany({ where: { submissionId } });
     const old = new Map(replaced.map((a) => [a.questionId, a]));
-    if (known === undefined && parsed.some((a) => !isUnchanged(a, old.get(a.questionId)))) return "ask" as const;
+    const known = parsed.some((a) => isUnstamped(a, old.get(a.questionId)) || !isUnchanged(a, old.get(a.questionId)))
+      ? await latestVersion(tx)
+      : null;
     const answeredAt = new Date();
     const rows = parsed.map((answer) => {
       const before = old.get(answer.questionId);
       const stamp = isUnchanged(answer, before)
-        ? {
-            systemVersionPid: before.systemVersionPid,
-            systemVersionNumber: before.systemVersionNumber,
-            answeredAt: before.answeredAt,
-          }
+        ? before.systemVersionPid === null && known
+          ? {
+              systemVersionPid: known.pid,
+              systemVersionNumber: known.number,
+              systemCardRevision: known.revision,
+              answeredAt: before.answeredAt,
+            }
+          : {
+              systemVersionPid: before.systemVersionPid,
+              systemVersionNumber: before.systemVersionNumber,
+              systemCardRevision: before.systemCardRevision,
+              answeredAt: before.answeredAt,
+            }
         : {
             systemVersionPid: known?.pid ?? null,
             systemVersionNumber: known?.number ?? null,
+            systemCardRevision: known?.revision ?? null,
             answeredAt,
           };
       // Closing freezes the question as it is now beside its answer; a draft follows the template instead.
@@ -131,7 +140,9 @@ export async function saveDraft(
     for (const row of rows) {
       const before = old.get(row.questionId);
       if (!before) await tx.submissionAnswer.create({ data: row });
-      else if (shouldClose || !isUnchanged(row, before)) await tx.submissionAnswer.update({ where: { id: before.id }, data: row });
+      else if (shouldClose || !isUnchanged(row, before) || row.systemVersionPid !== before.systemVersionPid) {
+        await tx.submissionAnswer.update({ where: { id: before.id }, data: row });
+      }
     }
     const given = new Set(rows.map((r) => r.questionId));
     const dropped = replaced.filter((a) => a.questionId !== null && !given.has(a.questionId));
@@ -149,7 +160,8 @@ export async function saveDraft(
       // no longer answered: no answer, and no stamp saying under which card version it was given
       await tx.submissionAnswer.update({
         where: { id: a.id },
-        data: { answer: null, score: null, systemVersionPid: null, systemVersionNumber: null, answeredAt: null, ...asked },
+        data: { answer: null, score: null, systemVersionPid: null, systemVersionNumber: null, systemCardRevision: null,
+                answeredAt: null, ...asked },
       });
     }
     await emitEvent(tx, {
@@ -164,11 +176,6 @@ export async function saveDraft(
     return "saved" as const;
   });
 
-  let saved = await attempt(latest);
-  if (saved === "ask") {
-    latest = await latestVersion(project, await callerToken());
-    saved = await attempt(latest);
-  }
   if (saved === "revised") return { error: REVISED };
   if (saved !== "saved") return { error: "Only draft submissions can be edited. Amend it first." };
 
@@ -233,6 +240,7 @@ export async function reopenForAmendment(
         score: a.score,
         systemVersionPid: a.systemVersionPid,
         systemVersionNumber: a.systemVersionNumber,
+        systemCardRevision: a.systemCardRevision,
         answeredAt: a.answeredAt,
       })),
     });
