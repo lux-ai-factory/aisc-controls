@@ -1,14 +1,16 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { PrismaClient } from "@prisma/client";
-import { projectDbFor } from "@/lib/projectDb";
+import { callerAccess, projectDbFor } from "@/lib/projectDb";
 import {
   archiveSubmission,
   discardDraft,
   reopenForAmendment,
   restoreSubmission,
+  type ActionState,
 } from "./actions";
 import DraftEditForm from "./DraftEditForm";
+import { ActionButton, AmendForm } from "./SubmissionActions";
 import ProofFiles from "./ProofFiles";
 import { filesByQuestion } from "@/lib/proofFiles";
 import { submissionIn } from "@/lib/submissions";
@@ -26,6 +28,8 @@ type ChainEntry = {
   status: "Draft" | "Closed";
   closedAt: Date | null;
   archivedAt: Date | null;
+  amendReason: string | null;
+  amendRequestedBy: string | null;
 };
 
 const chainSelect = {
@@ -35,7 +39,15 @@ const chainSelect = {
   closedAt: true,
   archivedAt: true,
   previousVersionId: true,
+  amendReason: true,
+  amendRequestedBy: true,
 } as const;
+
+/** Why an amendment was made and who asked for it, as one line; null for a first version. */
+function amendmentLine(v: { amendReason: string | null; amendRequestedBy: string | null }): string | null {
+  if (!v.amendReason) return null;
+  return v.amendRequestedBy ? `${v.amendReason} (requested by ${v.amendRequestedBy})` : v.amendReason;
+}
 
 /**
  * Returns the full draft-to-final version history for a submission, ordered
@@ -77,6 +89,8 @@ async function loadVersionChain(
       status: cursor.status as "Draft" | "Closed",
       closedAt: cursor.closedAt,
       archivedAt: cursor.archivedAt,
+      amendReason: cursor.amendReason,
+      amendRequestedBy: cursor.amendRequestedBy,
     });
   }
   return chain;
@@ -87,10 +101,13 @@ export default async function SubmissionDetailPage({
   searchParams,
 }: {
   params: Promise<{ project: string; id: string }>;
-  searchParams?: Promise<{ discard?: string }>;
+  searchParams?: Promise<{ discard?: string; report?: string }>;
 }) {
   const { project, id } = await params;
-  const askedToDiscard = (await searchParams)?.discard === "1";
+  const asked = await searchParams;
+  const askedToDiscard = asked?.discard === "1";
+  // The report download comes back here when the PDF could not be made (its route logs why).
+  const reportFailed = asked?.report === "failed";
 
   // Next does not add basePath to a raw <a href> link, so it is prefixed here
   // (as in SiteHeader) and the report download works when the app is served
@@ -102,6 +119,10 @@ export default async function SubmissionDetailPage({
   const prisma = await projectDbFor(project, { write: false });
   const sub = await submissionIn(prisma, id);
   if (!sub) notFound();
+  // A person who may only read the project is offered nothing that would change it; the actions refuse
+  // them anyway.
+  const access = await callerAccess(project);
+  const mayWrite = access.ok && access.mayWrite;
 
   const chain = await loadVersionChain(prisma, sub.id, sub.checklistId);
   const filesByQ = await filesByQuestion(prisma, sub.id);
@@ -110,6 +131,8 @@ export default async function SubmissionDetailPage({
   // An older closed version: its amendment already exists, so reopening it would only lead there.
   const at = chain.findIndex((v) => v.id === sub.id);
   const nextVersion = at >= 0 ? (chain[at + 1] ?? null) : null;
+  const previousVersion = at > 0 ? chain[at - 1] : null;
+  const amended = amendmentLine(sub);
 
   // A closed submission shows the questions as it answered them; a draft, the template as it is now.
   const sheet = answerSheet(sub.status, sub.checklist.questions, sub.answers);
@@ -136,9 +159,9 @@ export default async function SubmissionDetailPage({
   );
 
   // The reason and the requester come from the form; the action refuses the amendment without them.
-  async function amend(form: FormData) {
+  async function amend(_prev: ActionState, form: FormData): Promise<ActionState> {
     "use server";
-    await reopenForAmendment(project, id, {
+    return reopenForAmendment(project, id, {
       reason: String(form.get("reason") ?? ""),
       requestedBy: String(form.get("requestedBy") ?? ""),
     });
@@ -147,6 +170,9 @@ export default async function SubmissionDetailPage({
   return (
     <main className="page">
       <header className="page-header">
+        {reportFailed && (
+          <div className="error">The PDF could not be made just now. Try the download again in a moment.</div>
+        )}
         <h1>
           {sub.label}{" "}
           <span className={`status status--${sub.status.toLowerCase()}`}>
@@ -167,9 +193,17 @@ export default async function SubmissionDetailPage({
             <> · answered under {versionsAnswered.join(", ")} of the AI card</>
           )}
         </p>
+        {amended && (
+          <p className="meta">
+            Amends {previousVersion ? (
+              <Link href={`/p/${project}/submissions/${previousVersion.id}`}>v{previousVersion.version}</Link>
+            ) : `v${sub.version - 1}`}: {amended}
+          </p>
+        )}
         {!isDraft && sub.questionsVersion !== null && (
           <p className="meta">Answered under checklist revision {sub.questionsVersion}</p>
         )}
+        {!mayWrite && <p className="info-banner">You can read this project but not change it.</p>}
       </header>
 
       <section className="readiness-summary" aria-label="Coverage and maturity summary">
@@ -198,14 +232,10 @@ export default async function SubmissionDetailPage({
         <a className="btn" href={`${basePath}/p/${project}/submissions/${sub.id}/report`}>
           Download report (PDF)
         </a>
-        {isArchived && (
-          <form action={restoreSubmission.bind(null, project, sub.id)}>
-            <button className="btn" type="submit">
-              Restore from archive
-            </button>
-          </form>
+        {mayWrite && isArchived && (
+          <ActionButton action={restoreSubmission.bind(null, project, sub.id)} label="Restore from archive" />
         )}
-        {isDraft && !askedToDiscard && (
+        {mayWrite && isDraft && !askedToDiscard && (
           <Link className="btn ghost" href={`/p/${project}/submissions/${sub.id}?discard=1`}>
             Discard draft
           </Link>
@@ -216,47 +246,22 @@ export default async function SubmissionDetailPage({
             <Link href={`/p/${project}/submissions/${nextVersion.id}`}>v{nextVersion.version}</Link>
           </p>
         )}
-        {!isDraft && !isArchived && !nextVersion && (
+        {mayWrite && !isDraft && !isArchived && !nextVersion && (
           <>
-            <details className="amend">
-              <summary className="btn">Amend (makes version {sub.version + 1})</summary>
-              <form action={amend} className="qf-form">
-                <div className="field">
-                  <label htmlFor="amend-reason">Why are the answers amended?</label>
-                  <textarea id="amend-reason" name="reason" rows={3} required />
-                </div>
-                <div className="field">
-                  <label htmlFor="amend-requested-by">Who asked for it?</label>
-                  <input id="amend-requested-by" name="requestedBy" required />
-                </div>
-                <div className="qf-actions">
-                  <button className="btn" type="submit">
-                    Make version {sub.version + 1}
-                  </button>
-                </div>
-              </form>
-            </details>
-            <form action={archiveSubmission.bind(null, project, sub.id)}>
-              <button className="btn ghost" type="submit">
-                Archive
-              </button>
-            </form>
+            <AmendForm action={amend} nextVersion={sub.version + 1} />
+            <ActionButton action={archiveSubmission.bind(null, project, sub.id)} label="Archive" className="btn ghost" />
           </>
         )}
       </div>
 
-      {isDraft && askedToDiscard && (
+      {mayWrite && isDraft && askedToDiscard && (
         <section className="qf-section" aria-label="Discard draft">
           <p>Discard this draft and its answers? This cannot be undone.</p>
           <div className="qf-actions">
             <Link className="btn ghost" href={`/p/${project}/submissions/${sub.id}`}>
               Keep it
             </Link>
-            <form action={discardDraft.bind(null, project, sub.id)}>
-              <button className="btn" type="submit">
-                Yes, discard it
-              </button>
-            </form>
+            <ActionButton action={discardDraft.bind(null, project, sub.id)} label="Yes, discard it" />
           </div>
         </section>
       )}
@@ -278,6 +283,7 @@ export default async function SubmissionDetailPage({
                   {v.closedAt && (
                     <span className="meta">finalised {formatDateTime(v.closedAt)}</span>
                   )}
+                  {amendmentLine(v) && <span className="meta">amended: {amendmentLine(v)}</span>}
                 </>
               );
               // The version on screen is not a link: following it would only reload this page.
@@ -298,7 +304,7 @@ export default async function SubmissionDetailPage({
         </section>
       )}
 
-      {isDraft ? (
+      {isDraft && mayWrite ? (
         <DraftEditForm
           project={project}
           submissionId={sub.id}
