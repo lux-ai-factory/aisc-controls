@@ -16,8 +16,11 @@ const COPIES: [string, string][] = [
   ["src/vendor/aisc-access/refusal.ts", "access-ts/refusal.ts"],
   ["test/vendor/refusal.test.ts", "access-ts/test/refusal.test.ts"],
   ["src/vendor/aisc-access/cardLock.ts", "access-ts/cardLock.ts"],
+  ["src/vendor/aisc-access/holds.ts", "access-ts/holds.ts"],
+  ["test/vendor/holds.test.ts", "access-ts/test/holds.test.ts"],
   ["test/fixtures/projectdb-cases.json", "identity/projectdb-cases.json"],
   ["test/fixtures/refusal-cases.json", "identity/refusal-cases.json"],
+  ["test/fixtures/hold-refusal-cases.json", "identity/hold-refusal-cases.json"],
   ["test/fixtures/switch-cases.json", "identity/switch-cases.json"],
   ...["emit", "canonical", "gatewayToken", "switches"].map((f): [string, string] => [
     `src/vendor/aisc-ledger/${f}.ts`, `ledger-ts/${f}.ts`]),

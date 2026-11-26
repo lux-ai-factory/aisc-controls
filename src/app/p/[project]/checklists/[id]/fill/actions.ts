@@ -7,13 +7,17 @@ import { parseAnswers, REVISED } from "@/lib/checklistForm";
 import { emitEvent } from "@/vendor/aisc-ledger/emit";
 import { submissionState } from "@/lib/ledger/state";
 import { latestVersion } from "@/lib/systemVersion";
+import { claimSections } from "@/lib/checklistSections";
+import { callerIdentity } from "@/lib/access/callerIdentity";
+import { HoldRefused } from "@/vendor/aisc-access/holds";
+import type { Refusal } from "@/vendor/aisc-access/refusal";
 
 const schema = z.object({
   // trimmed, as saveDraft trims it: a blank label is refused here too
   label: z.string().trim().min(1, "Give this submission a name"),
 });
 
-export type SubmitState = { error?: string } | undefined;
+export type SubmitState = { error?: string; refusal?: Refusal } | undefined;
 
 export async function submitForm(
   project: string,
@@ -34,6 +38,8 @@ export async function submitForm(
 
   const validIds = new Set(checklist.questions.map((q) => q.id));
   const given = parseAnswers(formData, validIds);
+  const person = await callerIdentity();
+  const categories = new Map(checklist.questions.map((q) => [q.id, q.category]));
 
   // The submission and its ledger event, in one transaction. A review of the checklist locks it to
   // replace its questions: this waits for it, and refuses answers to questions it removed rather than
@@ -62,6 +68,8 @@ export async function submitForm(
       },
       select: { id: true },
     });
+    // the sections the new submission answers are held by the person who made it
+    await claimSections(tx, made.id, given.map((a) => categories.get(a.questionId) ?? null), person);
     const state = submissionState(parsed.data.label, "Draft", answers);
     await emitEvent(tx, {
       action: "controls.submission.created",
@@ -72,7 +80,11 @@ export async function submitForm(
       after: state,
     });
     return made;
+  }).catch((err: unknown) => {
+    if (err instanceof HoldRefused) return err;
+    throw err;
   });
+  if (created instanceof HoldRefused) return { error: created.refusal.message, refusal: created.refusal };
   if (!created) return { error: REVISED };
 
   redirect(`/p/${project}/submissions/${created.id}`);

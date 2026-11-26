@@ -9,9 +9,14 @@ import { latestVersion } from "@/lib/systemVersion";
 import { emitEvent } from "@/vendor/aisc-ledger/emit";
 import { submissionState } from "@/lib/ledger/state";
 import { carryProofFiles } from "@/lib/proofFiles";
+import { claimSections } from "@/lib/checklistSections";
+import { callerIdentity } from "@/lib/access/callerIdentity";
+import { HoldRefused } from "@/vendor/aisc-access/holds";
+import type { Refusal as RefusalObject } from "@/vendor/aisc-access/refusal";
 
-// savedAt: when a save went through (an ISO time), for the form to confirm it.
-export type ActionState = { error?: string; savedAt?: string } | undefined;
+// savedAt: when a save went through (an ISO time), for the form to confirm it. A save refused because someone
+// else holds a section carries the refusal beside its message.
+export type ActionState = { error?: string; savedAt?: string; refusal?: RefusalObject } | undefined;
 
 /** Every page of an answered checklist hangs off its project. The project is
  *  bound by the client, which is why each action checks it with the platform. */
@@ -79,6 +84,7 @@ export async function saveDraft(
   // since the page read them), and the latest version is read in the same
   // transaction, from the project's own database.
   const parsed = parseAnswers(formData, validIds);
+  const person = await callerIdentity();
 
   const saved = await prisma.$transaction(async (tx) => {
     // A review of the checklist locks it to replace its questions: this waits for it, and refuses an answer
@@ -128,6 +134,15 @@ export async function saveDraft(
         : {};
       return { submissionId, ...answer, ...stamp, ...asked };
     });
+    const given = new Set(rows.map((r) => r.questionId));
+    const dropped = replaced.filter((a) => a.questionId !== null && !given.has(a.questionId));
+    // Only the holder of a section saves its answers: the sections whose answers this save changes (a new,
+    // changed or no longer given answer) are claimed for the person saving before anything is written.
+    const changedQuestions = [
+      ...rows.filter((r) => !isUnchanged(r, old.get(r.questionId))).map((r) => r.questionId),
+      ...dropped.filter((a) => a.answer !== null || a.score !== null).map((a) => a.questionId as string),
+    ];
+    await claimSections(tx, submissionId, changedQuestions.map((q) => current.get(q)?.category ?? null), person);
     const after = submissionState(label, shouldClose ? "Closed" : "Draft", rows);
     await tx.submission.update({
       where: { id: submissionId },
@@ -144,8 +159,6 @@ export async function saveDraft(
         await tx.submissionAnswer.update({ where: { id: before.id }, data: row });
       }
     }
-    const given = new Set(rows.map((r) => r.questionId));
-    const dropped = replaced.filter((a) => a.questionId !== null && !given.has(a.questionId));
     const holdingFiles = new Set((await tx.submissionAnswerFile.findMany({
       where: { answerId: { in: dropped.map((a) => a.id) } }, select: { answerId: true },
     })).map((f) => f.answerId));
@@ -174,8 +187,12 @@ export async function saveDraft(
       after,
     });
     return "saved" as const;
+  }).catch((err: unknown) => {
+    if (err instanceof HoldRefused) return err;
+    throw err;
   });
 
+  if (saved instanceof HoldRefused) return { error: saved.refusal.message, refusal: saved.refusal };
   if (saved === "revised") return { error: REVISED };
   if (saved !== "saved") return { error: "Only draft submissions can be edited. Amend it first." };
 
