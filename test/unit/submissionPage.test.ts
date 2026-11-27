@@ -36,6 +36,8 @@ vi.mock("@/app/p/[project]/submissions/[id]/actions", () => ({
   saveDraft: async () => undefined,
 }));
 vi.mock("@/app/p/[project]/submissions/[id]/DraftEditForm", () => ({ default: () => null }));
+// who holds the sections is read from the platform (its own test is heldParts.test.ts)
+vi.mock("@/components/WhoHolds", () => ({ default: () => null }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: () => {} }),
   notFound: () => {

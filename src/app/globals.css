@@ -921,3 +921,7 @@ a.tag--source:hover {
   font-size: 13px;
   font-weight: 600;
 }
+
+/* Who holds each section of a draft (components/HeldParts.tsx): one line per section, its Take or Release beside it */
+.held-parts ul { list-style: none; margin: 0.5rem 0; padding: 0; }
+.held-parts li { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; padding: 0.25rem 0; font-size: 0.9rem; }

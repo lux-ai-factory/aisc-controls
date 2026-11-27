@@ -23,6 +23,7 @@ import { answeredCount, coverage, readinessPercent } from "@/lib/scoring";
 import { maturityLabel, statusLabel } from "@/lib/labels";
 import CardChangedBanner from "@/components/CardChangedBanner";
 import { cardChange, type CardChange } from "@/vendor/aisc-access/cardChange";
+import WhoHolds from "@/components/WhoHolds";
 
 type ChainEntry = {
   id: string;
@@ -211,6 +212,7 @@ export default async function SubmissionDetailPage({
           drawn={drawn && { version: drawn.version, revision: drawn.revision }}
           statusUrl={`${basePath}/p/${project}/api/card-state`}
         />
+        {isDraft && <WhoHolds project={project} kind="fill_checklist" subject={sub.id} />}
       </header>
 
       <section className="readiness-summary" aria-label="Coverage and maturity summary">
