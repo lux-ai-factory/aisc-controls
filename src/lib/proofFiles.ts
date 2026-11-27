@@ -8,12 +8,18 @@
  * links are frozen, and a new version starts with the previous version's links (carryProofFiles).
  *
  * Each change and its ledger event are one transaction: the route handler passes its own recorder, so
- * the event is written where the route names its action.
+ * the event is written where the route names its action. Attaching or removing a file is a save on the
+ * section of its question (docs/specs/who-does-what.md, section 2): the change claims that section for the
+ * person making it in the same transaction, and one by someone else than its holder is refused with who
+ * holds it.
  */
 import type { Prisma, PrismaClient } from "@prisma/client";
 
+import { claimSections } from "@/lib/checklistSections";
 import { MAX_FILES_PER_QUESTION, type ProofLink } from "@/lib/proofFileShape";
 import { storeProofFile, type StoredFile } from "@/lib/proofStore";
+import { HoldRefused } from "@/vendor/aisc-access/holds";
+import type { Refusal } from "@/vendor/aisc-access/refusal";
 import { beforeTransaction } from "@/vendor/aisc-ledger/emit";
 
 export { formatSize, MAX_FILES_PER_QUESTION, type ProofLink } from "@/lib/proofFileShape";
@@ -29,7 +35,11 @@ export type ProofDetails = {
 };
 type Tx = Prisma.TransactionClient;
 export type ProofRecorder = (tx: Tx, answerId: string, details: ProofDetails) => Promise<unknown>;
-export type ProofResult = { ok: true; file: ProofLink } | { ok: false; status: number; error: string };
+export type ProofResult =
+  | { ok: true; file: ProofLink }
+  | { ok: false; status: number; error: string; refusal?: Refusal };
+/** Who is attaching or removing a file: the subject a section is held by, and the name others see. */
+export type ProofPerson = { subject: string; name: string };
 
 const NOT_DRAFT = "Only a draft takes or loses files. Amend the submission first.";
 const FULL = `A question takes at most ${MAX_FILES_PER_QUESTION} files. Remove one first.`;
@@ -40,6 +50,16 @@ const REMOVED = "removed-";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const refused = (status: number, error: string): ProofResult => ({ ok: false, status, error });
+
+/** A transaction's result, or the refusal of a claim it raised (the transaction is rolled back). */
+async function unlessHeld(change: Promise<ProofResult>): Promise<ProofResult> {
+  try {
+    return await change;
+  } catch (err) {
+    if (err instanceof HoldRefused) return { ok: false, status: 409, error: err.refusal.message, refusal: err.refusal };
+    throw err;
+  }
+}
 
 type LinkRow = {
   fileId: string; name: string; mime: string; size: number; sha256: string; uploadedBy: string | null; uploadedAt: Date;
@@ -91,6 +111,7 @@ export async function attachProofFile(
   questionId: string,
   upload: { name: string; bytes: Uint8Array },
   uploadedBy: string | null,
+  person: ProofPerson,
   record: ProofRecorder,
 ): Promise<ProofResult> {
   const { sub, refusal } = await locate(prisma, submissionId, questionId);
@@ -102,12 +123,12 @@ export async function attachProofFile(
   if (!stored.ok) return stored;
 
   await beforeTransaction();
-  const result: ProofResult = await prisma.$transaction(async (tx) => {
+  const result: ProofResult = await unlessHeld(prisma.$transaction(async (tx) => {
     const locked = await lockDraft(tx, submissionId, sub.checklistId);
     if (locked) return locked;
-    if (!(await tx.question.findUnique({ where: { id: questionId }, select: { id: true } }))) {
-      return refused(404, NO_QUESTION);                                     // a review removed it meanwhile
-    }
+    const question = await tx.question.findUnique({ where: { id: questionId }, select: { category: true } });
+    if (!question) return refused(404, NO_QUESTION);                        // a review removed it meanwhile
+    await claimSections(tx, submissionId, [question.category], person);
     if ((await filesOn(tx, submissionId, questionId)) >= MAX_FILES_PER_QUESTION) return refused(409, FULL);
     const answer = (await tx.submissionAnswer.findUnique({ where: { submissionId_questionId: { submissionId, questionId } } }))
       ?? (await tx.submissionAnswer.create({ data: { submissionId, questionId } }));
@@ -117,7 +138,7 @@ export async function attachProofFile(
     });
     await record(tx, answer.id, detailsOf(submissionId, questionId, link));
     return { ok: true, file: asLink(link) };
-  });
+  }));
   if (!result.ok) {
     // the platform keeps every file it stored: this one is linked to nothing, so it is named here to be found
     console.warn(`controls: proof file ${stored.file.id} of project ${pid} was stored but not linked `
@@ -133,6 +154,7 @@ export async function removeProofFile(
   submissionId: string,
   questionId: string,
   fileId: string,
+  person: ProofPerson,
   record: ProofRecorder,
 ): Promise<ProofResult> {
   if (!UUID.test(fileId)) return refused(404, NO_FILE);
@@ -140,9 +162,12 @@ export async function removeProofFile(
   if (refusal) return refusal;
 
   await beforeTransaction();
-  return prisma.$transaction(async (tx) => {
+  return unlessHeld(prisma.$transaction(async (tx) => {
     const locked = await lockDraft(tx, submissionId, sub.checklistId);
     if (locked) return locked;
+    const question = await tx.question.findUnique({ where: { id: questionId }, select: { category: true } });
+    if (!question) return refused(404, NO_FILE);                            // a review removed it meanwhile
+    await claimSections(tx, submissionId, [question.category], person);
     const answer = await tx.submissionAnswer.findUnique({ where: { submissionId_questionId: { submissionId, questionId } } });
     const link = answer
       ? await tx.submissionAnswerFile.findUnique({ where: { answerId_fileId: { answerId: answer.id, fileId } } })
@@ -154,7 +179,7 @@ export async function removeProofFile(
     }
     await record(tx, answer.id, detailsOf(submissionId, questionId, link));
     return { ok: true, file: asLink(link) };
-  });
+  }));
 }
 
 /** The file linked to this question of this submission, or null. A question removed since is named as

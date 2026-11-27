@@ -8,6 +8,7 @@
  * DELETE unlinks it from a draft's answer and records `control.proof.removed`; the platform keeps the file.
  */
 import { projectDbFor, writableProject } from "@/lib/projectDb";
+import { callerIdentity } from "@/lib/access/callerIdentity";
 import { attachmentHeader, linkedFile, refuseCrossSite, removeProofFile } from "@/lib/proofFiles";
 import { readProofFile } from "@/lib/proofStore";
 import { emitEvent } from "@/vendor/aisc-ledger/emit";
@@ -47,9 +48,9 @@ export async function DELETE(request: Request, { params }: Params): Promise<Resp
   const { project, id, question, file } = await params;
   const { prisma, refused } = await writableProject(project);
   if (refused) return Response.json(refused, { status: 403 });
-  const result = await removeProofFile(prisma, id, question, file, (tx, answerId, details) =>
+  const result = await removeProofFile(prisma, id, question, file, await callerIdentity(), (tx, answerId, details) =>
     emitEvent(tx, { action: "control.proof.removed", itemType: "answer", itemId: answerId, details }));
   return result.ok
     ? Response.json({ removed: result.file.id }, { status: 200 })
-    : Response.json({ error: result.error }, { status: result.status });
+    : Response.json({ error: result.error, refusal: result.refusal }, { status: result.status });
 }
