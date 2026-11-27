@@ -27,6 +27,8 @@ export default function DraftEditForm({
   scoresByQ,
   filesByQ = {},
   basePath = "",
+  cardVersion = null,
+  cardRevision = null,
 }: {
   project: string;
   submissionId: string;
@@ -38,6 +40,9 @@ export default function DraftEditForm({
   filesByQ?: Record<string, ProofLink[]>;
   /** The path the app is served under, for the files' links (a raw link does not get it from Next). */
   basePath?: string;
+  /** The card state the page was drawn on, posted with the form: closing is asked once when only it moved. */
+  cardVersion?: string | null;
+  cardRevision?: number | null;
 }) {
   const action = saveDraft.bind(null, project, submissionId);
   const [state, formAction, pending] = useActionState<ActionState, FormData>(
@@ -48,10 +53,20 @@ export default function DraftEditForm({
   useLeaveGuard(formRef, pending, state?.savedAt);
 
   const grouped = groupByCategory(questions);
+  // after the platform's one question, the form goes on with the card state it named
+  const confirm = state?.confirm;
+  const drawnVersion = confirm?.version ?? cardVersion;
+  const drawnRevision = confirm?.revision ?? cardRevision;
 
   return (
     <form ref={formRef} action={formAction} onSubmit={keepTypedOnRefusal(formAction)} className="qf-form">
       {state?.error && <div className="error">{state.error}</div>}
+      {drawnVersion && drawnRevision && (
+        <>
+          <input type="hidden" name="card_version" value={drawnVersion} />
+          <input type="hidden" name="card_revision" value={drawnRevision} />
+        </>
+      )}
       {/* the browser formats it, so the time is the reader's own */}
       {state?.savedAt && (
         <p className="info-banner">Draft saved at {formatTime(new Date(state.savedAt))}</p>
@@ -119,7 +134,7 @@ export default function DraftEditForm({
           value="close"
           disabled={pending}
         >
-          {pending ? "Saving…" : "Finalise submission"}
+          {pending ? "Saving…" : (confirm?.label ?? "Finalise submission")}
         </button>
       </div>
     </form>

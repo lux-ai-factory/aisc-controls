@@ -13,10 +13,16 @@ import { claimSections } from "@/lib/checklistSections";
 import { callerIdentity } from "@/lib/access/callerIdentity";
 import { HoldRefused } from "@/vendor/aisc-access/holds";
 import type { Refusal as RefusalObject } from "@/vendor/aisc-access/refusal";
+import { submitTask, type DrawnCardState } from "@/lib/workTasks";
+import { callerToken } from "@/lib/access/callerToken";
+import { platformUrl } from "@/lib/appUrls";
 
 // savedAt: when a save went through (an ISO time), for the form to confirm it. A save refused because someone
-// else holds a section carries the refusal beside its message.
-export type ActionState = { error?: string; savedAt?: string; refusal?: RefusalObject } | undefined;
+// else holds a section carries the refusal beside its message. A close asked to confirm because only the card
+// state moved carries the card state to close on, and the label of the one button that does.
+export type ActionState =
+  | { error?: string; savedAt?: string; refusal?: RefusalObject; confirm?: DrawnCardState & { label: string } }
+  | undefined;
 
 /** Every page of an answered checklist hangs off its project. The project is
  *  bound by the client, which is why each action checks it with the platform. */
@@ -43,6 +49,21 @@ function isUnchanged(answer: ParsedAnswer, before: SubmissionAnswer | undefined)
 /** An answer given again as it is stored, whose stored answer has no card version stamp. */
 function isUnstamped(answer: ParsedAnswer, before: SubmissionAnswer | undefined): boolean {
   return isUnchanged(answer, before) && before.systemVersionPid === null;
+}
+
+/** The card state the page was drawn on, as its form posts it; null when it posts none. */
+function drawnCardState(formData: FormData): DrawnCardState | null {
+  const version = formData.get("card_version");
+  const revision = Number(formData.get("card_revision"));
+  return typeof version === "string" && version && Number.isInteger(revision) && revision > 0
+    ? { version, revision }
+    : null;
+}
+
+/** Whether the project's holding is on: only then does a close submit its task. */
+async function holdsOn(prisma: PrismaClient): Promise<boolean> {
+  const [row] = await prisma.$queryRaw<{ on: boolean }[]>`SELECT work.holds_on() AS on`;
+  return Boolean(row?.on);
 }
 
 /** A unique key two requests raced for (Prisma's P2002). */
@@ -86,7 +107,8 @@ export async function saveDraft(
   const parsed = parseAnswers(formData, validIds);
   const person = await callerIdentity();
 
-  const saved = await prisma.$transaction(async (tx) => {
+  // One save of the form, as a draft or closing it.
+  const write = (shouldClose: boolean) => prisma.$transaction(async (tx) => {
     // A review of the checklist locks it to replace its questions: this waits for it, and refuses an answer
     // to a question it removed rather than failing on the foreign key.
     const [checklist] = await tx.$queryRaw<{ questions_version: number }[]>`
@@ -191,6 +213,24 @@ export async function saveDraft(
     if (err instanceof HoldRefused) return err;
     throw err;
   });
+
+  // Closing is the step's completing action: while holding is on it submits the submission's task through the
+  // platform, as the person closing. The answers are saved first, as a draft, so the task holds them; a close
+  // the platform refuses leaves that draft and says why. A project with no such task closes as before.
+  const submits = shouldClose && (await holdsOn(prisma));
+  let saved = await write(shouldClose && !submits);
+  if (submits && saved === "saved") {
+    const submitted = await submitTask(project, "fill_checklist", submissionId, drawnCardState(formData),
+      { platformUrl: platformUrl(), token: await callerToken() });
+    if (!submitted.ok && !submitted.noTask) {
+      revalidatePath(`${inProject(project)}/submissions/${submissionId}`);
+      const confirm = submitted.moved
+        ? { confirm: { ...submitted.moved, label: `Finalise on revision ${submitted.moved.revision}` } }
+        : {};
+      return { error: submitted.message, savedAt: new Date().toISOString(), ...confirm };
+    }
+    saved = await write(true);
+  }
 
   if (saved instanceof HoldRefused) return { error: saved.refusal.message, refusal: saved.refusal };
   if (saved === "revised") return { error: REVISED };

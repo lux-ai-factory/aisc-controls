@@ -21,6 +21,8 @@ import { cardVersionShort } from "@/lib/cardVersionLabel";
 import { stampOf } from "@/lib/report";
 import { answeredCount, coverage, readinessPercent } from "@/lib/scoring";
 import { maturityLabel, statusLabel } from "@/lib/labels";
+import CardChangedBanner from "@/components/CardChangedBanner";
+import { cardChange, type CardChange } from "@/vendor/aisc-access/cardChange";
 
 type ChainEntry = {
   id: string;
@@ -158,6 +160,10 @@ export default async function SubmissionDetailPage({
     totalQuestions,
   );
 
+  // The card state the page is drawn on: the banner says when it moves, and closing is asked once when only it
+  // moved. A database that cannot say leaves both out.
+  const drawn: CardChange | null = await cardChange(prisma).catch(() => null);
+
   // One button makes the next version; nothing is asked.
   async function amend(): Promise<ActionState> {
     "use server";
@@ -201,6 +207,10 @@ export default async function SubmissionDetailPage({
           <p className="meta">Answered under checklist revision {sub.questionsVersion}</p>
         )}
         {!mayWrite && <p className="info-banner">You can read this project but not change it.</p>}
+        <CardChangedBanner
+          drawn={drawn && { version: drawn.version, revision: drawn.revision }}
+          statusUrl={`${basePath}/p/${project}/api/card-state`}
+        />
       </header>
 
       <section className="readiness-summary" aria-label="Coverage and maturity summary">
@@ -311,6 +321,8 @@ export default async function SubmissionDetailPage({
           scoresByQ={scoresByQ}
           filesByQ={filesByQ}
           basePath={basePath}
+          cardVersion={drawn?.version ?? null}
+          cardRevision={drawn?.revision ?? null}
         />
       ) : (
         groupByCategory(sheet.questions).map((group, gi) => (

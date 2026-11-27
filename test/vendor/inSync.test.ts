@@ -16,6 +16,8 @@ const COPIES: [string, string][] = [
   ["src/vendor/aisc-access/refusal.ts", "access-ts/refusal.ts"],
   ["test/vendor/refusal.test.ts", "access-ts/test/refusal.test.ts"],
   ["src/vendor/aisc-access/cardLock.ts", "access-ts/cardLock.ts"],
+  ["src/vendor/aisc-access/cardChange.ts", "access-ts/cardChange.ts"],
+  ["test/vendor/cardChange.test.ts", "access-ts/test/cardChange.test.ts"],
   ["src/vendor/aisc-access/holds.ts", "access-ts/holds.ts"],
   ["test/vendor/holds.test.ts", "access-ts/test/holds.test.ts"],
   ["test/fixtures/projectdb-cases.json", "identity/projectdb-cases.json"],
