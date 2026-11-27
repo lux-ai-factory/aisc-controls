@@ -1,0 +1,16 @@
+{
+  "about": "What an amended checklist submission looks like in controls.submission: a submission that follows another one, whether or not a reason was given. Shared by the controls app, which writes it, and the report renderer, which lists it as an amendment.",
+  "amendments": [
+    {
+      "name": "an amendment with a reason and a requester",
+      "submission": {"version": 2, "follows_another": true,
+                     "amend_reason": "A question was misread", "amend_requested_by": "dana"},
+      "report": {"reason": "A question was misread", "requested_by": "dana"}
+    },
+    {
+      "name": "an amendment without a reason",
+      "submission": {"version": 2, "follows_another": true, "amend_reason": null, "amend_requested_by": null},
+      "report": {"reason": "no reason given"}
+    }
+  ]
+}
