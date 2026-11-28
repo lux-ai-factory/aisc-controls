@@ -23,10 +23,22 @@ function unverifiedClaims(token: string): Claims | null {
   }
 }
 
-/** The name the claims give: email, user name, display name, subject; null when none is text. */
+/** The name a proof file's uploader is recorded by: email, user name, display name, subject; null when none is
+ *  text. */
 export function nameFromClaims(claims: Claims | null): string | null {
   if (!claims) return null;
   for (const key of ["email", "preferred_username", "name", "sub"]) {
+    const value = claims[key];
+    if (typeof value === "string" && value.trim()) return value.trim().slice(0, 200);
+  }
+  return null;
+}
+
+/** The name a person is shown by: display name, user name, email, subject; null when none is text. Everything but
+ *  a proof file's uploader names a person this way (docs/specs/who-does-what.md, section 7). */
+export function displayNameFromClaims(claims: Claims | null): string | null {
+  if (!claims) return null;
+  for (const key of ["name", "preferred_username", "email", "sub"]) {
     const value = claims[key];
     if (typeof value === "string" && value.trim()) return value.trim().slice(0, 200);
   }
